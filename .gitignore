@@ -1,0 +1,10 @@
+Manifest.toml
+*.cov
+*.mem
+.DS_Store
+*.mps
+*.mps.gz
+*.sol
+*.sol.gz
+*.vipr
+*.vipr.gz
