@@ -633,16 +633,24 @@ function _apply_branch_eff!(
 end
 
 """
-    vorc_propagate_bounds!(vb::VIPRBuilder; max_rounds::Int = 10) -> Vector{Tuple{Int, Char, Int}}
+    vorc_propagate_bounds!(
+      vb::VIPRBuilder;
+      max_rounds::Int = 10,
+      max_row_nnz::Int = 500,
+      stats::VORCStats = VORCStats(),
+    ) -> Vector{Tuple{Int, Char, Int}}
 
-Run Szeider's certified root bound propagation directly inside `vb`, emitting assumption-free
-`{ lin }` (and `{ rnd }` on integer variables) derivations for every tightened variable bound
-and updating `vb.var_lb_to_vipr` / `vb.var_ub_to_vipr`. Returns `(var_j, sense, vipr_idx0)`
-for all newly derived bounds.
+Run certified root bound propagation directly inside `vb` in `O(nnz(A))` operations per round via
+two-pass activity-residual evaluation:
+1. Pass 1 computes the row's extreme cancelling activity `M` and counts unbounded support entries
+   (`n_inf`); rows with `n_inf >= 2` are skipped in `O(|supp(a_i)|)` without rational divisions.
+2. Pass 2 evaluates each pivot candidate's exact bound `cand_rhs` in `O(1)` from `M` and allocates
+   `{ lin }` / `{ rnd }` proof lines only when `final_rhs` strictly tightens the current domain.
 """
 function vorc_propagate_bounds!(
   vb::VIPRBuilder;
   max_rounds::Int = 10,
+  max_row_nnz::Int = 500,
   stats::VORCStats = VORCStats(),
 )
   em = vb.em
@@ -654,8 +662,9 @@ function vorc_propagate_bounds!(
     changed_in_round = 0
     for con_idx0 = 0:(n_base - 1)
       con = vb.base_cons[con_idx0 + 1]
-      # Skip 1-variable box bound rows themselves
-      length(con.coeffs) <= 1 && continue
+      L = length(con.coeffs)
+      # Skip 1-variable box rows and ultra-dense global rows that would bloat certificate lines
+      (L <= 1 || (max_row_nnz > 0 && L > max_row_nnz)) && continue
 
       directions = if con.sense == 'E'
         (('G', true), ('L', false))
@@ -666,44 +675,53 @@ function vorc_propagate_bounds!(
       end
 
       for (_, as_ge) in directions
-        for (j_piv, a_j) in con.coeffs
-          iszero(a_j) && continue
-          # Determine whether this row+direction yields an upper or lower bound on x_{j_piv}:
-          # If as_ge (sum a_i x_i >= b): a_j > 0 => lower bound on x_j; a_j < 0 => upper bound on x_j.
-          # If !as_ge (sum a_i x_i <= b): a_j > 0 => upper bound on x_j; a_j < 0 => lower bound on x_j.
-          is_ub = as_ge ? (a_j < 0) : (a_j > 0)
-          derived_sense = is_ub ? 'L' : 'G'
-
-          # Check if all other variables k != j_piv have the required cancelling bound
-          possible = true
-          terms = Tuple{Int, ExactRational}[(con_idx0, one(ExactRational) / a_j)]
-          cand_rhs = con.rhs / a_j
-
-          for (k, a_k) in con.coeffs
-            k == j_piv && continue
-            iszero(a_k) && continue
-            mult_k = -(a_k / a_j)
-            # For derived_sense == 'G', mult_k > 0 needs 'G' (lb), mult_k < 0 needs 'L' (ub)
-            # For derived_sense == 'L', mult_k < 0 needs 'G' (lb), mult_k > 0 needs 'L' (ub)
-            need_lb = derived_sense == 'G' ? (mult_k > 0) : (mult_k < 0)
-            bk = eff[k]
-            if need_lb
-              if !bk.has_lb
-                possible = false
-                break
-              end
-              push!(terms, (bk.lb_idx0, mult_k))
-              cand_rhs += mult_k * bk.lb_val
+        # Pass 1: O(L) extreme cancelling activity M_fin and unbounded-variable count n_inf
+        # For as_ge (sum a_k x_k >= b), cancelling k != j uses ub_k if a_k > 0, lb_k if a_k < 0.
+        # For !as_ge (sum a_k x_k <= b), cancelling k != j uses lb_k if a_k > 0, ub_k if a_k < 0.
+        n_inf = 0
+        inf_var = 0
+        act_fin = zero(ExactRational)
+        for (k, a_k) in con.coeffs
+          iszero(a_k) && continue
+          bk = eff[k]
+          use_ub = as_ge ? (a_k > 0) : (a_k < 0)
+          if use_ub
+            if bk.has_ub
+              act_fin += a_k * bk.ub_val
             else
-              if !bk.has_ub
-                possible = false
-                break
-              end
-              push!(terms, (bk.ub_idx0, mult_k))
-              cand_rhs += mult_k * bk.ub_val
+              n_inf += 1
+              inf_var = k
+              n_inf >= 2 && break
+            end
+          else
+            if bk.has_lb
+              act_fin += a_k * bk.lb_val
+            else
+              n_inf += 1
+              inf_var = k
+              n_inf >= 2 && break
             end
           end
-          possible || continue
+        end
+        n_inf >= 2 && continue
+
+        # Pass 2: O(1) exact candidate bound evaluation per eligible pivot variable
+        for (j_piv, a_j) in con.coeffs
+          iszero(a_j) && continue
+          (n_inf == 1 && j_piv != inf_var) && continue
+
+          bj = eff[j_piv]
+          if n_inf == 1
+            res_other = act_fin
+          else
+            use_ub_j = as_ge ? (a_j > 0) : (a_j < 0)
+            vj_cancel = use_ub_j ? bj.ub_val : bj.lb_val
+            res_other = act_fin - a_j * vj_cancel
+          end
+
+          cand_rhs = (con.rhs - res_other) / a_j
+          is_ub = as_ge ? (a_j < 0) : (a_j > 0)
+          derived_sense = is_ub ? 'L' : 'G'
 
           final_rhs = if em.is_integer[j_piv]
             is_ub ? (floor(BigInt, cand_rhs) // BigInt(1)) : (ceil(BigInt, cand_rhs) // BigInt(1))
@@ -711,16 +729,20 @@ function vorc_propagate_bounds!(
             cand_rhs
           end
 
-          bj = eff[j_piv]
           strictly_tighter =
             is_ub ? (!bj.has_ub || final_rhs < bj.ub_val) : (!bj.has_lb || final_rhs > bj.lb_val)
           strictly_tighter || continue
 
-          # Emit exact {lin} step (merging any duplicate constraint indices cleanly)
-          merged_dict = Dict{Int, ExactRational}()
-          for (ci, mv) in terms
-            nv = get(merged_dict, ci, zero(ExactRational)) + mv
-            iszero(nv) ? delete!(merged_dict, ci) : (merged_dict[ci] = nv)
+          # Only construct and emit {lin}/{rnd} terms when a bound strictly improves!
+          merged_dict = Dict{Int, ExactRational}(con_idx0 => one(ExactRational) / a_j)
+          for (k, a_k) in con.coeffs
+            (k == j_piv || iszero(a_k)) && continue
+            bk = eff[k]
+            use_ub_k = as_ge ? (a_k > 0) : (a_k < 0)
+            bnd_idx0 = use_ub_k ? bk.ub_idx0 : bk.lb_idx0
+            mult_k = -(a_k / a_j)
+            nv = get(merged_dict, bnd_idx0, zero(ExactRational)) + mult_k
+            iszero(nv) ? delete!(merged_dict, bnd_idx0) : (merged_dict[bnd_idx0] = nv)
           end
           clean_terms = Tuple{Int, ExactRational}[
             (ci, merged_dict[ci]) for ci in sort!(collect(keys(merged_dict)))
@@ -744,6 +766,23 @@ function vorc_propagate_bounds!(
             eff[j_piv] = _EffVarBound(true, final_rhs, use_idx0, bj.has_ub, bj.ub_val, bj.ub_idx0)
             vb.var_lb_to_vipr[j_piv] = use_idx0
           end
+          # Update act_fin in O(1) if j_piv's newly tightened bound is its cancelling bound in this direction!
+          if n_inf == 0
+            use_ub_j = as_ge ? (a_j > 0) : (a_j < 0)
+            if use_ub_j && is_ub
+              act_fin += a_j * (final_rhs - bj.ub_val)
+            elseif !use_ub_j && !is_ub
+              act_fin += a_j * (final_rhs - bj.lb_val)
+            end
+          elseif n_inf == 1 && j_piv == inf_var
+            use_ub_j = as_ge ? (a_j > 0) : (a_j < 0)
+            if (use_ub_j && is_ub) || (!use_ub_j && !is_ub)
+              act_fin += a_j * final_rhs
+              n_inf = 0
+              inf_var = 0
+            end
+          end
+
           stats.num_propagated_bounds += 1
           changed_in_round += 1
           push!(added, (j_piv, derived_sense, use_idx0))
@@ -2144,11 +2183,12 @@ function vorc_generate_root_cuts!(
 end
 
 # Helper: solve initial MIP via black-box solver when x_star is not supplied
-function _solve_initial_mip_oracle(em::ExactModel, mip_optimizer)
+function _solve_initial_mip_oracle(em::ExactModel, mip_optimizer; mip_time_limit_sec::Float64 = 0.0)
   n = length(em.c)
   mip = Model(mip_optimizer)
   set_silent(mip)
   MOI.supports(backend(mip), MOI.NumberOfThreads()) && MOI.set(mip, MOI.NumberOfThreads(), 1)
+  mip_time_limit_sec > 0.0 && set_time_limit_sec(mip, mip_time_limit_sec)
   x = Vector{VariableRef}(undef, n)
   for j = 1:n
     v = @variable(mip)
@@ -2224,6 +2264,7 @@ function synthesize_vipr(
   prove_infeasible::Bool = false,
   lp_optimizer = nothing,
   mip_optimizer = HiGHS.Optimizer,
+  mip_time_limit_sec::Float64 = 0.0,
   search::Symbol = :dfs,
   strong_branching::Bool = false,
   propagate::Bool = false,
@@ -2254,7 +2295,8 @@ function synthesize_vipr(
     x_cand = if x_star !== nothing
       x_star
     else
-      (st_mip, x_mip) = _solve_initial_mip_oracle(em, mip_optimizer)
+      (st_mip, x_mip) =
+        _solve_initial_mip_oracle(em, mip_optimizer; mip_time_limit_sec = mip_time_limit_sec)
       if st_mip == :infeasible
         is_infeas = true
         nothing
