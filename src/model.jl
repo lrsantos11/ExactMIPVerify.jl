@@ -39,6 +39,7 @@ struct ExactModel
   indicators::Vector{IndicatorRow{ExactRational}}
   int_vars::Vector{Int}
   cont_vars::Vector{Int}
+  is_integer::BitVector
   varnames::Vector{String}
   connames::Vector{String}
   varindices::Dict{String, Int}
@@ -77,10 +78,12 @@ function ExactModel(qps::QPSData{ExactRational}; mps_sha256::String = "")
   lin_rows = Int[i for i = 1:m if !is_ind[i]]
   int_vars = Int[]
   cont_vars = Int[]
+  is_int = falses(n)
   for j = 1:n
     vt = qps.vartypes[j]
     if vt == QPSReader.VTYPE_Binary || vt == QPSReader.VTYPE_Integer
       push!(int_vars, j)
+      is_int[j] = true
     else
       push!(cont_vars, j)
     end
@@ -106,6 +109,7 @@ function ExactModel(qps::QPSData{ExactRational}; mps_sha256::String = "")
     indicators,
     int_vars,
     cont_vars,
+    is_int,
     copy(qps.varnames),
     copy(qps.connames),
     copy(qps.varindices),

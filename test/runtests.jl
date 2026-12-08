@@ -12,4 +12,5 @@ using ExactMIPVerify
   include("test_neumaier_shcherbina.jl")
   include("test_primal_and_indicators.jl")
   include("test_vipr_and_llm4mip.jl")
+  include("test_vorc.jl")
 end

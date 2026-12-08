@@ -42,7 +42,9 @@ bnd = compute_safe_lp_bound(em)
   - *Section 4:* `safe_infeasibility_certificate` & `certify_lp_infeasibility` ($d(u) > 0$ Farkas certificates and borderline valid cuts, supporting objective-branching cutoffs).
   - *Sections 6–7:* `mir_rounding_lemma` (Lemma 6.1), `safe_aggregate_row`, and `safe_mir_pair_cut`.
   - *Section 8:* `safe_generalized_gomory_cut` (residual-compensated traditional and Ceria–Cornuéjols–Dawande generalized Gomory cuts).
-- **VIPR 1.0 Proof Authoring & Pure-Julia Proof Checker:** `VIPRBuilder` DSL (`lin`, `rnd`, `asm`, `uns`, `SOL`, `RTP range`/`inf`) and standalone `verify_vipr` checker compatible with `scipopt/vipr`.
+- **VIPR 1.0 / 1.1 Proof Authoring, Pure-Julia Checker & Stefan Szeider (CP 2026) `VORC` Black-Box Proof Synthesizer:**
+  - `VIPRBuilder` DSL (`lin`, `rnd`, `asm`, `uns`, `SOL`, `RTP range`/`infeas`, `OBJ` shorthand) and standalone `verify_vipr` exact rational proof checker compatible with `scipopt/vipr`.
+  - `synthesize_vipr`: Complete Julia implementation of Stefan Szeider (*CP 2026*, `vorc`) oracle-guided `VIPR 1.1` certificate construction from black-box solvers (`HiGHS`, `Gurobi`, `COPT`), featuring 13-level cascaded continued-fraction rationalization (`10^6..10^18`), free-variable constraint elimination, node-effective LHS repair, certified root bound propagation, DFS with assumption-set backjumping, Best-First B&B, reliability/strong branching, and automatic mixed-integer `SOL` basis rationalization via `rationalize_primal`.
 - **LLM4MIP Campaign Utilities:** On-demand `Scratch.jl` MIPLIB fetcher (`fetch_miplib_mps`), Table 6 baseline/incumbent anomaly detector (`audit_campaign_instance`), and precision-preserving instance anonymizer (`anonymize_mps_exact`).
 
 ## LP Oracles (`HiGHS.jl` & Pure-Julia `Tulip.jl`) and Optional `Nemo.jl` Acceleration

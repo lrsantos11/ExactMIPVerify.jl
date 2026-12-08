@@ -195,6 +195,7 @@ include("solutions.jl")
 include("primal.jl")
 include("neumaier_shcherbina.jl")
 include("vipr.jl")
+include("vorc.jl")
 include("llm4mip.jl")
 
 export ExactRational,
@@ -242,6 +243,14 @@ export ExactRational,
   add_vipr_solution!,
   write_vipr,
   verify_vipr,
+  VORC_CASCADE_DENOMS,
+  VORCStats,
+  VORCResult,
+  continued_fraction_rational,
+  vorc_derive_bound,
+  vorc_derive_farkas,
+  vorc_propagate_bounds!,
+  synthesize_vipr,
   InstanceCampaignAudit,
   audit_campaign_instance,
   anonymize_mps_exact,
