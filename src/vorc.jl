@@ -873,6 +873,7 @@ function _reliability_branch_select!(
   parent_obj::Float64,
   pseudocosts::Dict{Int, _PseudocostEntry},
   stats::VORCStats,
+  depth::Int = 0,
 )
   em = orac.vb.em
   cands = Tuple{Int, Float64, Float64}[]
@@ -895,7 +896,8 @@ function _reliability_branch_select!(
     !rel && push!(unrel, c)
   end
   sort!(unrel; by = x -> x[3], rev = true)
-  n_strong = min(length(unrel), _VORC_MAX_STRONG_CANDS)
+  max_probes = depth == 0 ? _VORC_MAX_STRONG_CANDS : (depth <= 5 ? 4 : 2)
+  n_strong = min(length(unrel), max_probes)
 
   for i = 1:n_strong
     (j, val, _) = unrel[i]
@@ -935,17 +937,33 @@ function _reliability_branch_select!(
     end
   end
 
+  # Global mean pseudocosts in objective units for uninitialized variable directions
+  tot_dn_sum = 0.0
+  tot_dn_cnt = 0
+  tot_up_sum = 0.0
+  tot_up_cnt = 0
+  for pc_v in values(pseudocosts)
+    tot_dn_sum += pc_v.down_sum
+    tot_dn_cnt += pc_v.down_cnt
+    tot_up_sum += pc_v.up_sum
+    tot_up_cnt += pc_v.up_cnt
+  end
+  avg_dn = tot_dn_cnt > 0 ? (tot_dn_sum / tot_dn_cnt) : 1.0
+  avg_up = tot_up_cnt > 0 ? (tot_up_sum / tot_up_cnt) : 1.0
+  if avg_dn < 1e-12 && avg_up < 1e-12
+    avg_dn = 1.0
+    avg_up = 1.0
+  end
+
   best_j, best_val = cands[1][1], cands[1][2]
   best_score = -1.0
   for (j, val, _) in cands
     fpart = val - floor(val)
     pc = get(pseudocosts, j, nothing)
-    (q_dn, q_up) = if pc !== nothing && pc.down_cnt > 0 && pc.up_cnt > 0
-      ((pc.down_sum / pc.down_cnt) * fpart, (pc.up_sum / pc.up_cnt) * (1.0 - fpart))
-    else
-      f = min(fpart, 1.0 - fpart)
-      (f, f)
-    end
+    psi_dn = (pc !== nothing && pc.down_cnt > 0) ? (pc.down_sum / pc.down_cnt) : avg_dn
+    psi_up = (pc !== nothing && pc.up_cnt > 0) ? (pc.up_sum / pc.up_cnt) : avg_up
+    q_dn = psi_dn * fpart
+    q_up = psi_up * (1.0 - fpart)
     sc = (1.0 - _VORC_RELIABILITY_MU) * min(q_dn, q_up) + _VORC_RELIABILITY_MU * max(q_dn, q_up)
     if sc > best_score
       best_score = sc
@@ -1115,7 +1133,7 @@ function _vorc_solve_dfs!(
   end
 
   br = if strong
-    _reliability_branch_select!(orac, primals, obj_val, pseudocosts, stats)
+    _reliability_branch_select!(orac, primals, obj_val, pseudocosts, stats, depth)
   else
     _select_branch_var(primals, em.is_integer, _VORC_INT_TOL)
   end
@@ -1331,7 +1349,7 @@ function _vorc_solve_bestfs!(
     local res_root = -1
     try
       br = if strong
-        _reliability_branch_select!(orac, primals, obj_val, pseudocosts, stats)
+        _reliability_branch_select!(orac, primals, obj_val, pseudocosts, stats, length(branches))
       else
         _select_branch_var(primals, em.is_integer, _VORC_INT_TOL)
       end
@@ -1751,9 +1769,11 @@ function _build_vorc_gmi_candidate(
     act_x = sum((Float64(cj) * primals[j] for (j, cj) in a_gmi); init = 0.0)
     viol = Float64(b_gmi) - act_x
     nrm = max(1.0, sqrt(sum((Float64(cj)^2 for (_, cj) in a_gmi); init = 0.0)))
-    norm_viol = viol / nrm
-    score = norm_viol / (1.0 + 0.05 * sqrt(length(a_gmi)))
-    if viol > 1e-4 && norm_viol >= min_efficacy * 0.5
+    euclid_viol = viol / nrm
+    split_bal = min(Float64(f_tilde), Float64(one_minus_f))
+    # Canonical GMI slack-space RHS is normalized to 1, so `viol` (~1.0) is scale-invariant
+    score = (viol * (0.5 + split_bal)) / (1.0 + 0.08 * sqrt(length(a_gmi)))
+    if viol >= min_efficacy && euclid_viol >= 1e-3
       recipe = (d_split, pi0, f_tilde, one_minus_f, eq_mults, npos_rows, nneg_rows)
       return (score, :gmi, a_gmi, b_gmi, Tuple{Int, ExactRational}[], recipe)
     end
@@ -2038,22 +2058,33 @@ function vorc_generate_root_cuts!(
       end
       !any(keep) && fill!(keep, true)
     else
-      # Require meaningful bound progress unless root gap closed completely
-      meaningful = true
-      if !isnan(initial_lp_obj) && z_lin_star !== nothing
+      zero_obj = all(iszero, em.c)
+      for t = 1:T_cnt
+        (v_idx, cref, _) = tentative[t]
+        is_act = if zero_obj
+          MOI.get(orac.model, MOI.ConstraintBasisStatus(), cref) != MOI.BASIC
+        else
+          abs(get(end_mults, v_idx, 0.0)) > 1e-9
+        end
+        is_act && (keep[t] = true)
+      end
+
+      # Require meaningful bound progress (higher bar for dense cuts to avoid ASCII byte bloat)
+      if any(keep) && !isnan(initial_lp_obj) && z_lin_star !== nothing
         init_gap = abs(Float64(z_lin_star) - initial_lp_obj)
         imp = em.objsense == :max ? (initial_lp_obj - end_lp_obj) : (end_lp_obj - initial_lp_obj)
-        if init_gap > 1e-6 && imp < 0.02 * init_gap && imp < 1e-3
-          meaningful = false
-        end
-      end
-      if meaningful
+        act_nnz = 0
+        act_cnt = 0
         for t = 1:T_cnt
-          (v_idx, cref, _) = tentative[t]
-          is_act =
-            abs(get(end_mults, v_idx, 0.0)) > 1e-9 ||
-            MOI.get(orac.model, MOI.ConstraintBasisStatus(), cref) != MOI.BASIC
-          is_act && (keep[t] = true)
+          if keep[t]
+            act_nnz += length(tentative[t][3][3])
+            act_cnt += 1
+          end
+        end
+        mean_nnz = act_cnt > 0 ? (act_nnz / act_cnt) : 0.0
+        min_rel_gap = mean_nnz > 25.0 ? 0.08 : 0.02
+        if init_gap > 1e-6 && (imp < min_rel_gap * init_gap || imp < 1e-4)
+          fill!(keep, false)
         end
       end
     end
