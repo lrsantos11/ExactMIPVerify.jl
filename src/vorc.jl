@@ -431,6 +431,7 @@ end
 function _default_vorc_lp_optimizer()
   return optimizer_with_attributes(
     HiGHS.Optimizer,
+    "threads" => 1,
     "presolve" => "off",
     "solver" => "simplex",
     "simplex_strategy" => 1,
@@ -1928,6 +1929,7 @@ function vorc_generate_root_cuts!(
   cut_rounds::Int = 5,
   cut_mode::Symbol = :auto,
   max_cuts_per_round::Int = 15,
+  max_gmi_cuts::Int = 3,
   min_cut_efficacy::Float64 = 0.08,
   active_cuts_only::Bool = true,
   stats::VORCStats = VORCStats(),
@@ -1941,6 +1943,8 @@ function vorc_generate_root_cuts!(
   n_pre = length(vb.base_cons) + length(vb.derivations)
   virt_cons = Dict{Int, _VIPRCon}()
   tentative = Vector{Tuple{Int, ConstraintRef, Any}}() # (virt_idx, cref, cand)
+  gmi_tent_cnt = 0
+  allow_gmi_round = true
 
   initial_lp_obj = NaN
   prev_lp_obj = em.objsense == :max ? Inf : -Inf
@@ -2002,10 +2006,13 @@ function vorc_generate_root_cuts!(
       end
       isempty(y_float) && continue
 
+      can_try_gmi = allow_gmi_round && gmi_tent_cnt < max_gmi_cuts
       cand = if cut_mode == :cg
         _build_vorc_cg_candidate(vb, k_var, f0, y_float, primals, bm, min_cut_efficacy, virt_cons)
       elseif cut_mode == :gmi
-        _build_vorc_gmi_candidate(vb, k_var, y_float, primals, bm, min_cut_efficacy, virt_cons)
+        can_try_gmi ?
+        _build_vorc_gmi_candidate(vb, k_var, y_float, primals, bm, min_cut_efficacy, virt_cons) :
+        nothing
       else
         c_cg = _build_vorc_cg_candidate(
           vb,
@@ -2018,7 +2025,10 @@ function vorc_generate_root_cuts!(
           virt_cons,
         )
         c_cg !== nothing ? c_cg :
-        _build_vorc_gmi_candidate(vb, k_var, y_float, primals, bm, min_cut_efficacy, virt_cons)
+        (
+          can_try_gmi ?
+          _build_vorc_gmi_candidate(vb, k_var, y_float, primals, bm, min_cut_efficacy, virt_cons) : nothing
+        )
       end
       if cand !== nothing
         sig_key = (cand[3], cand[4])
@@ -2031,9 +2041,16 @@ function vorc_generate_root_cuts!(
 
     isempty(cands) && break
     sort!(cands; by = c -> c[1], rev = true)
-    n_take = min(length(cands), max_cuts_per_round)
-    for idx_c = 1:n_take
-      cand = cands[idx_c]
+    taken_this_round = 0
+    gmi_added_this_round = 0
+    for cand in cands
+      taken_this_round >= max_cuts_per_round && break
+      if cand[2] == :gmi
+        gmi_tent_cnt >= max_gmi_cuts && continue
+        gmi_tent_cnt += 1
+        gmi_added_this_round += 1
+      end
+      taken_this_round += 1
       virt_idx = n_pre + length(tentative)
       vcon = _VIPRCon("_tent_$virt_idx", 'G', cand[4], cand[3])
       virt_cons[virt_idx] = vcon
@@ -2041,6 +2058,9 @@ function vorc_generate_root_cuts!(
       orac.cref_map[virt_idx] = cref
       push!(tentative, (virt_idx, cref, cand))
     end
+    taken_this_round == 0 && break
+    # Keep GMI cuts strictly rank-1 (over original rows) once any GMI cuts are separated
+    gmi_added_this_round > 0 && (allow_gmi_round = false)
   end
 
   isempty(tentative) && return 0
@@ -2075,14 +2095,16 @@ function vorc_generate_root_cuts!(
         imp = em.objsense == :max ? (initial_lp_obj - end_lp_obj) : (end_lp_obj - initial_lp_obj)
         act_nnz = 0
         act_cnt = 0
+        has_gmi = false
         for t = 1:T_cnt
           if keep[t]
             act_nnz += length(tentative[t][3][3])
             act_cnt += 1
+            tentative[t][3][2] == :gmi && (has_gmi = true)
           end
         end
         mean_nnz = act_cnt > 0 ? (act_nnz / act_cnt) : 0.0
-        min_rel_gap = mean_nnz > 25.0 ? 0.08 : 0.02
+        min_rel_gap = (mean_nnz > 25.0 || has_gmi) ? 0.08 : 0.02
         if init_gap > 1e-6 && (imp < min_rel_gap * init_gap || imp < 1e-4)
           fill!(keep, false)
         end
@@ -2126,6 +2148,7 @@ function _solve_initial_mip_oracle(em::ExactModel, mip_optimizer)
   n = length(em.c)
   mip = Model(mip_optimizer)
   set_silent(mip)
+  MOI.supports(backend(mip), MOI.NumberOfThreads()) && MOI.set(mip, MOI.NumberOfThreads(), 1)
   x = Vector{VariableRef}(undef, n)
   for j = 1:n
     v = @variable(mip)
@@ -2207,6 +2230,7 @@ function synthesize_vipr(
   cut_rounds::Int = 0,
   cut_mode::Symbol = :auto,
   max_cuts_per_round::Int = 15,
+  max_gmi_cuts::Int = 3,
   min_cut_efficacy::Float64 = 0.08,
   active_cuts_only::Bool = true,
   max_nodes::Int = 50_000,
@@ -2279,6 +2303,7 @@ function synthesize_vipr(
       cut_rounds = cut_rounds,
       cut_mode = cut_mode,
       max_cuts_per_round = max_cuts_per_round,
+      max_gmi_cuts = max_gmi_cuts,
       min_cut_efficacy = min_cut_efficacy,
       active_cuts_only = active_cuts_only,
       stats = stats,
