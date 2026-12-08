@@ -141,5 +141,20 @@ ENDATA
     rep_bad = verify_unbounded_ray(em_u, [0 // 1, 0 // 1], [1 // 1, 1 // 2])
     @test !rep_bad.is_valid_unbounded_ray
     @test !rep_bad.ray_discrete_valid
+
+    # Direct JuMP -> ExactModel constructor (including GenericModel{ExactRational} & INDICATORS round-trip)
+    jm_rt = GenericModel{ExactRational}()
+    @variable(jm_rt, x_b[1:3], Bin)
+    @variable(jm_rt, y_c >= 0)
+    @constraint(jm_rt, 2 * x_b[1] + 3 * x_b[2] + (1 // 3) * y_c >= 3)
+    @constraint(jm_rt, x_b[3] => {y_c == 7 // 5})
+    @objective(jm_rt, Min, x_b[1] + 2 * x_b[2] + 4 * x_b[3] + 3 * y_c + (1 // 2))
+    em_rt = ExactModel(jm_rt; name = "JuMPDirect")
+    @test em_rt.name == "JuMPDirect"
+    @test length(em_rt.int_vars) == 3
+    @test length(em_rt.cont_vars) == 1
+    @test length(em_rt.indicators) == 1
+    @test em_rt.c0 == 1 // 2
+    @test audit_primal(em_rt, [1 // 1, 1 // 1, 1 // 1, 7 // 5]).is_exact_feasible
   end
 end

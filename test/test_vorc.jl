@@ -209,4 +209,94 @@ ENDATA
     @test res_ns.obj_exact == -2 // 1
     @test res_ns.verification !== nothing && res_ns.verification.is_valid
   end
+
+  @testset "Root Cutting Planes: Construction A (2-line CG) & Construction B (5-line GMI)" begin
+    # 1. Construction A (:cg) on Szeider pp. 6–7 running example:
+    #    1 fractional-shift CG cut (x1 + x2 >= 2) solves the problem at the ROOT NODE (1 B&B node,
+    #    ZERO branching assumptions!) in fewer DER lines than pure VORC's 8-step tree!
+    mps_sz = """
+NAME SzeiderWithCG
+ROWS
+ N OBJ
+ G C4
+COLUMNS
+ x1 OBJ 2 C4 3
+ x2 OBJ 3 C4 2
+RHS
+ rhs C4 4
+BOUNDS
+ BV bnd x1
+ BV bnd x2
+ENDATA
+"""
+    em_sz = with_logger(Logging.NullLogger()) do
+      load_exact_model(IOBuffer(mps_sz))
+    end
+    res_cg = synthesize_vipr(em_sz; cut_rounds = 3, cut_mode = :cg, verify = true)
+    @test res_cg.status == :optimal_certified
+    @test res_cg.obj_exact == 5 // 1
+    @test res_cg.stats.num_cg_cuts >= 1
+    @test res_cg.stats.num_bnb_nodes == 1
+    @test res_cg.stats.num_asm_steps == 0
+    @test res_cg.verification.is_valid
+
+    # 2. Construction B (:gmi) on a Mixed-Integer Program with continuous y >= 0 and free w:
+    #    min 3 z + 7 y  s.t.  2 z + 3 y >= 4, w - y == 2, z in {0, 1, 2}, y >= 0, w free
+    #    LP optimum has y = 0, z = 2? Wait: test a MIP with fractional LP optimum z* = 3/2, y* = 0:
+    #    min 2 z + 10 y  s.t.  2 z + 5 y >= 3,  w - y == 1,  z in {0, 1, 2},  y >= 0, w free
+    #    - LP optimum: y = 0, z = 3/2 (obj = 3.0)
+    #    - Integer z = 1 => 5 y >= 1 => y = 1/5 => obj = 2 + 2 = 4
+    #    - Integer z = 2 => y = 0   => obj = 4 (OPT = 4!)
+    #    One 5-line GMI cut on z + 5/2 y >= 3/2 derives z + 5 y >= 2 (valid for both z <= 1 and z >= 2!),
+    #    raising the root LP bound directly to 4.0 and closing at the ROOT NODE (1 B&B node)!
+    mps_gmi = """
+NAME MixedGMIRoot
+ROWS
+ N OBJ
+ G c1
+ E c2
+COLUMNS
+    MARK0000  'MARKER'                 'INTORG'
+    z         OBJ       2.0            c1        2.0
+    MARK0001  'MARKER'                 'INTEND'
+    y         OBJ       10.0           c1        5.0
+    y         c2        -1.0
+    w         c2        1.0
+RHS
+    rhs       c1        3.0            c2        1.0
+BOUNDS
+ UP bnd       z         2.0
+ FR bnd       w
+ENDATA
+"""
+    em_gmi = with_logger(Logging.NullLogger()) do
+      load_exact_model(IOBuffer(mps_gmi))
+    end
+    res_gmi = synthesize_vipr(em_gmi; cut_rounds = 2, cut_mode = :gmi, verify = true)
+    @test res_gmi.status == :optimal_certified
+    @test res_gmi.obj_exact == 4 // 1
+    @test res_gmi.stats.num_gmi_cuts >= 1
+    @test res_gmi.stats.num_bnb_nodes == 1
+    @test res_gmi.verification.is_valid
+
+    # 3. GCD Strengthening (3 x1 + 6 x2 -> x1 + 2 x2 >= 2) + Active-Cut DAG Compression via ExactModel(JuMP):
+    jm_gcd = GenericModel{ExactRational}()
+    @variable(jm_gcd, 0 <= x_g[1:2] <= 3, Int)
+    @constraint(jm_gcd, 2 * x_g[1] + 6 * x_g[2] >= 3)
+    @constraint(jm_gcd, 6 * x_g[1] + 2 * x_g[2] >= 3)
+    @objective(jm_gcd, Min, x_g[1] + x_g[2])
+    em_gcd = ExactModel(jm_gcd; name = "GCDSymmetric")
+    res_gcd = synthesize_vipr(
+      em_gcd;
+      cut_rounds = 2,
+      cut_mode = :cg,
+      active_cuts_only = true,
+      verify = true,
+    )
+    @test res_gcd.status == :optimal_certified
+    @test res_gcd.obj_exact == 2 // 1
+    @test res_gcd.stats.num_bnb_nodes == 1
+    @test res_gcd.stats.num_asm_steps == 0
+    @test res_gcd.verification.is_valid
+  end
 end

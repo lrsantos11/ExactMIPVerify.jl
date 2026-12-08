@@ -104,6 +104,8 @@ mutable struct VORCStats
   num_asm_steps::Int
   num_uns_steps::Int
   num_propagated_bounds::Int
+  num_cg_cuts::Int
+  num_gmi_cuts::Int
   num_cp_domain_pruned::Int
   num_cp_bound_pruned::Int
   num_backjumps::Int
@@ -112,7 +114,7 @@ mutable struct VORCStats
   max_cascade_denom::Int64
 end
 
-VORCStats() = VORCStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, Int64(0))
+VORCStats() = VORCStats(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, Int64(0))
 
 """
     VORCResult
@@ -140,8 +142,18 @@ function Base.show(io::IO, r::VORCResult)
     io,
     "VORCResult($(r.status), obj=$(Float64(r.obj_exact)), nodes=$(r.stats.num_bnb_nodes), ",
     "ders=$nd [lin=$(r.stats.num_lin_steps), rnd=$(r.stats.num_rnd_steps), ",
-    "asm=$(r.stats.num_asm_steps), uns=$(r.stats.num_uns_steps)], $v_ok)",
+    "asm=$(r.stats.num_asm_steps), uns=$(r.stats.num_uns_steps), ",
+    "cg=$(r.stats.num_cg_cuts), gmi=$(r.stats.num_gmi_cuts)], $v_ok)",
   )
+end
+
+@inline function _get_vorc_con(
+  vb::VIPRBuilder,
+  idx0::Int,
+  virt_cons::Union{Nothing, Dict{Int, _VIPRCon}} = nothing,
+)
+  (virt_cons !== nothing && haskey(virt_cons, idx0)) && return virt_cons[idx0]
+  return _get_vipr_con(vb, idx0)
 end
 
 # Core Section 4 unified {lin} derivation: exact linear combination + free-var elimination + LHS repair + suitability
@@ -150,7 +162,8 @@ function _vorc_derive_lin_core(
   rat_mults_in::Dict{Int, ExactRational},
   target_lhs::Dict{Int, ExactRational},
   target_sense::Char,
-  bound_map::Vector{Tuple{Int, Int}}, # 1-based var j => (lb_idx0, ub_idx0), -1 if absent
+  bound_map::Vector{Tuple{Int, Int}}; # 1-based var j => (lb_idx0, ub_idx0), -1 if absent
+  virt_cons::Union{Nothing, Dict{Int, _VIPRCon}} = nothing,
 )
   rat_mults = Dict{Int, ExactRational}(k => v for (k, v) in rat_mults_in if !iszero(v))
   isempty(rat_mults) && return nothing
@@ -159,7 +172,7 @@ function _vorc_derive_lin_core(
   lhs = Dict{Int, ExactRational}()
   rhs = zero(ExactRational)
   for (idx0, lam) in rat_mults
-    con = _get_vipr_con(vb, idx0)
+    con = _get_vorc_con(vb, idx0, virt_cons)
     for (j, aij) in con.coeffs
       nv = get(lhs, j, zero(ExactRational)) + lam * aij
       iszero(nv) ? delete!(lhs, j) : (lhs[j] = nv)
@@ -193,7 +206,7 @@ function _vorc_derive_lin_core(
       best_weight = NEG_INF
       for (idx0, lam) in rat_mults
         iszero(lam) && continue
-        con = _get_vipr_con(vb, idx0)
+        con = _get_vorc_con(vb, idx0, virt_cons)
         aij = get(con.coeffs, j, zero(ExactRational))
         if !iszero(aij)
           w = abs(lam * aij)
@@ -206,7 +219,7 @@ function _vorc_derive_lin_core(
       end
       best_idx < 0 && return nothing
       adj = deficit / best_coeff
-      con = _get_vipr_con(vb, best_idx)
+      con = _get_vorc_con(vb, best_idx, virt_cons)
       for (v, cv) in con.coeffs
         nv = get(lhs, v, zero(ExactRational)) + adj * cv
         iszero(nv) ? delete!(lhs, v) : (lhs[v] = nv)
@@ -241,7 +254,7 @@ function _vorc_derive_lin_core(
     iszero(new_m) ? delete!(rat_mults, con_idx) : (rat_mults[con_idx] = new_m)
     nv = get(lhs, j, zero(ExactRational)) + deficit
     iszero(nv) ? delete!(lhs, j) : (lhs[j] = nv)
-    rhs += deficit * _get_vipr_con(vb, con_idx).rhs
+    rhs += deficit * _get_vorc_con(vb, con_idx, virt_cons).rhs
   end
 
   # Step 4: Exact LHS verification
@@ -250,7 +263,7 @@ function _vorc_derive_lin_core(
 
   # Step 5: Suitability verification (Section 4.4)
   for (idx0, lam) in rat_mults
-    con = _get_vipr_con(vb, idx0)
+    con = _get_vorc_con(vb, idx0, virt_cons)
     s = _vorc_suitability_sign(lam, con.sense)
     (target_sense == 'G' && s < 0) && return nothing
     (target_sense == 'L' && s > 0) && return nothing
@@ -1397,6 +1410,686 @@ function _vorc_solve_bestfs!(
   error("VORC BestFS queue exhausted before root unsplit completed")
 end
 
+# ---------------------------------------------------------------------------
+# Certified Root Cutting Planes:
+#   Construction A: 2-line Fractional-Shift Chvátal–Gomory Cut (1 lin + 1 rnd)
+#   Construction B: 5-line GMI / MIR Split-Disjunction Cut (2 asm + 2 lin + 1 uns)
+# ---------------------------------------------------------------------------
+
+const _VORC_CUT_DENOMS = Int64[1_000_000, 100_000_000, 10_000_000_000]
+const _VORC_MAX_CUT_COEFF = BigInt(100_000)
+
+function _is_compact_cut(lhs::Dict{Int, ExactRational}, rhs::ExactRational)
+  (abs(numerator(rhs)) <= _VORC_MAX_CUT_COEFF * 100 && denominator(rhs) <= _VORC_MAX_CUT_COEFF) ||
+    return false
+  for (_, c) in lhs
+    (abs(numerator(c)) <= _VORC_MAX_CUT_COEFF && denominator(c) <= _VORC_MAX_CUT_COEFF) ||
+      return false
+  end
+  return true
+end
+
+function _extract_oracle_basis_lu(
+  orac::_VORCOracle,
+  virt_cons::Union{Nothing, Dict{Int, _VIPRCon}} = nothing,
+)
+  vb = orac.vb
+  n = length(vb.em.c)
+  basic_vars = Int[]
+  for j = 1:n
+    MOI.get(orac.model, MOI.VariableBasisStatus(), orac.vars[j]) == MOI.BASIC &&
+      push!(basic_vars, j)
+  end
+  nb_cons = Int[]
+  for (idx0, cref) in orac.cref_map
+    MOI.get(orac.model, MOI.ConstraintBasisStatus(), cref) != MOI.BASIC && push!(nb_cons, idx0)
+  end
+  sort!(nb_cons)
+  kb = length(basic_vars)
+  (kb == 0 || kb != length(nb_cons)) && return nothing
+
+  var_to_bpos = zeros(Int, n)
+  for (q, j) in enumerate(basic_vars)
+    var_to_bpos[j] = q
+  end
+
+  I_idx = Int[]
+  J_idx = Int[]
+  V_val = Float64[]
+  for (p, idx0) in enumerate(nb_cons)
+    con = _get_vorc_con(vb, idx0, virt_cons)
+    for (j, aij) in con.coeffs
+      q = var_to_bpos[j]
+      if q > 0 && !iszero(aij)
+        push!(I_idx, q)
+        push!(J_idx, p)
+        push!(V_val, Float64(aij))
+      end
+    end
+  end
+
+  AT_B = sparse(I_idx, J_idx, V_val, kb, kb)
+  F = lu(AT_B; check = false)
+  issuccess(F) || return nothing
+  return (F, basic_vars, var_to_bpos, nb_cons)
+end
+
+function _build_vorc_cg_candidate(
+  vb::VIPRBuilder,
+  k_var::Int,
+  f0::Float64,
+  y_float::Dict{Int, Float64},
+  primals::Vector{Float64},
+  bm::Vector{Tuple{Int, Int}},
+  min_efficacy::Float64,
+  virt_cons::Union{Nothing, Dict{Int, _VIPRCon}} = nothing,
+)
+  em = vb.em
+  # Construction A requires zero continuous support on all participating rows
+  for idx0 in keys(y_float)
+    con = _get_vorc_con(vb, idx0, virt_cons)
+    all(j -> em.is_integer[j], keys(con.coeffs)) || return nothing
+  end
+
+  tau1 = f0 <= 0.5 ? 1 : -1
+  for tau in (tau1, -tau1)
+    for max_d in _VORC_CUT_DENOMS
+      y_hat = Dict{Int, ExactRational}()
+      for (idx0, val) in y_float
+        r = ExactRational(tau) * continued_fraction_rational(val, max_d)
+        !iszero(r) && (y_hat[idx0] = r)
+      end
+      isempty(y_hat) && continue
+
+      d_target = Dict{Int, ExactRational}(k_var => ExactRational(tau))
+      lam_init = Dict{Int, ExactRational}()
+      ok_row = true
+
+      for (idx0, yi) in y_hat
+        con = _get_vorc_con(vb, idx0, virt_cons)
+        if con.sense == 'E'
+          lam_init[idx0] = yi
+        else
+          sig = con.sense == 'G' ? BigInt(1) : BigInt(-1)
+          di = BigInt(1)
+          for (_, aij) in con.coeffs
+            di = lcm(di, denominator(aij))
+            if di > BigInt(1_000_000)
+              ok_row = false
+              break
+            end
+          end
+          ok_row || break
+          gp = (ExactRational(sig) * yi) / ExactRational(di)
+          mi = floor(BigInt, gp)
+          fi = gp - (mi // BigInt(1))
+          scale_m = ExactRational(mi * sig * di)
+          if !iszero(scale_m)
+            for (j, aij) in con.coeffs
+              nv = get(d_target, j, zero(ExactRational)) - scale_m * aij
+              iszero(nv) ? delete!(d_target, j) : (d_target[j] = nv)
+            end
+          end
+          if !iszero(fi)
+            lam_init[idx0] = fi * ExactRational(di * sig)
+          end
+        end
+      end
+
+      (!ok_row || isempty(d_target) || isempty(lam_init)) && continue
+      _is_obj_rnd_applicable(em, d_target) || continue
+
+      # GCD Strengthening: divide integer target LHS and multipliers by g = gcd(|d_j|) >= 1 before {rnd}
+      g_lhs = BigInt(0)
+      for (_, cj) in d_target
+        g_lhs = gcd(g_lhs, abs(numerator(cj)))
+        g_lhs == 1 && break
+      end
+      if g_lhs > 1
+        g_rat = ExactRational(g_lhs)
+        for j in collect(keys(d_target))
+          d_target[j] /= g_rat
+        end
+        for idx0 in collect(keys(lam_init))
+          lam_init[idx0] /= g_rat
+        end
+      end
+
+      core = _vorc_derive_lin_core(vb, lam_init, d_target, 'G', bm; virt_cons = virt_cons)
+      core === nothing && continue
+      (lhs_c, rhs_lin, terms_c) = core
+      rhs_rnd = ceil(BigInt, rhs_lin) // BigInt(1)
+      rhs_rnd > rhs_lin || continue
+      _is_compact_cut(lhs_c, rhs_rnd) || continue
+
+      act_x = sum((Float64(cj) * primals[j] for (j, cj) in lhs_c); init = 0.0)
+      viol = Float64(rhs_rnd) - act_x
+      # Scale-invariant fractional violation check with mild sparsity preference
+      score = viol / (1.0 + 0.08 * sqrt(length(lhs_c)))
+      if viol >= min_efficacy
+        return (score, :cg, lhs_c, rhs_rnd, terms_c, nothing)
+      end
+    end
+  end
+  return nothing
+end
+
+function _build_vorc_gmi_candidate(
+  vb::VIPRBuilder,
+  k_var::Int,
+  y_float::Dict{Int, Float64},
+  primals::Vector{Float64},
+  bm::Vector{Tuple{Int, Int}},
+  min_efficacy::Float64,
+  virt_cons::Union{Nothing, Dict{Int, _VIPRCon}} = nothing,
+)
+  em = vb.em
+  target_ek = Dict{Int, ExactRational}(k_var => one(ExactRational))
+
+  for max_d in _VORC_CUT_DENOMS
+    y_hat = Dict{Int, ExactRational}()
+    for (idx0, val) in y_float
+      r = continued_fraction_rational(val, max_d)
+      !iszero(r) && (y_hat[idx0] = r)
+    end
+    isempty(y_hat) && continue
+
+    sum_a = Dict{Int, ExactRational}()
+    beta = zero(ExactRational)
+    for (idx0, yi) in y_hat
+      con = _get_vorc_con(vb, idx0, virt_cons)
+      for (j, aij) in con.coeffs
+        nv = get(sum_a, j, zero(ExactRational)) + yi * aij
+        iszero(nv) ? delete!(sum_a, j) : (sum_a[j] = nv)
+      end
+      beta += yi * con.rhs
+    end
+
+    # Free-variable elimination for variables lacking any bound row
+    elim_ok = true
+    for _rnd = 1:30
+      unbnd_j = 0
+      for j in union(keys(sum_a), keys(target_ek))
+        def_j = get(target_ek, j, zero(ExactRational)) - get(sum_a, j, zero(ExactRational))
+        iszero(def_j) && continue
+        (lb_i, ub_i) = bm[j]
+        if lb_i < 0 && ub_i < 0
+          unbnd_j = j
+          break
+        end
+      end
+      unbnd_j == 0 && break
+      def_j =
+        get(target_ek, unbnd_j, zero(ExactRational)) - get(sum_a, unbnd_j, zero(ExactRational))
+      best_idx = -1
+      best_aij = zero(ExactRational)
+      best_w = NEG_INF
+      for (idx0, yi) in y_hat
+        con = _get_vorc_con(vb, idx0, virt_cons)
+        aij = get(con.coeffs, unbnd_j, zero(ExactRational))
+        if !iszero(aij) && abs(yi * aij) > best_w
+          best_w = abs(yi * aij)
+          best_idx = idx0
+          best_aij = aij
+        end
+      end
+      if best_idx < 0
+        elim_ok = false
+        break
+      end
+      adj = def_j / best_aij
+      con = _get_vorc_con(vb, best_idx, virt_cons)
+      for (v, cv) in con.coeffs
+        nv = get(sum_a, v, zero(ExactRational)) + adj * cv
+        iszero(nv) ? delete!(sum_a, v) : (sum_a[v] = nv)
+      end
+      beta += adj * con.rhs
+      ny = get(y_hat, best_idx, zero(ExactRational)) + adj
+      iszero(ny) ? delete!(y_hat, best_idx) : (y_hat[best_idx] = ny)
+    end
+    elim_ok || continue
+
+    # Absorb remaining rationalization residuals into closest available bound slack (Neumaier & Shcherbina Sec. 8)
+    rep_ok = true
+    for j in collect(union(keys(sum_a), keys(target_ek)))
+      def_j = get(target_ek, j, zero(ExactRational)) - get(sum_a, j, zero(ExactRational))
+      iszero(def_j) && continue
+      (lb_i, ub_i) = bm[j]
+      bnd_idx = if lb_i >= 0 && ub_i >= 0
+        dl = abs(primals[j] - Float64(_get_vorc_con(vb, lb_i, virt_cons).rhs))
+        du = abs(primals[j] - Float64(_get_vorc_con(vb, ub_i, virt_cons).rhs))
+        dl <= du ? lb_i : ub_i
+      elseif lb_i >= 0
+        lb_i
+      elseif ub_i >= 0
+        ub_i
+      else
+        -1
+      end
+      if bnd_idx < 0
+        rep_ok = false
+        break
+      end
+      ny = get(y_hat, bnd_idx, zero(ExactRational)) + def_j
+      iszero(ny) ? delete!(y_hat, bnd_idx) : (y_hat[bnd_idx] = ny)
+      nv = get(sum_a, j, zero(ExactRational)) + def_j
+      iszero(nv) ? delete!(sum_a, j) : (sum_a[j] = nv)
+      beta += def_j * _get_vorc_con(vb, bnd_idx, virt_cons).rhs
+    end
+    (rep_ok && sum_a == target_ek) || continue
+
+    f0_q = beta - (floor(BigInt, beta) // BigInt(1))
+    (f0_q <= 1 // 100_000 || f0_q >= 99_999 // 100_000) && continue
+
+    d_split = Dict{Int, ExactRational}(k_var => one(ExactRational))
+    beta_tilde = beta
+    eq_mults = Tuple{Int, ExactRational}[]
+    npos_rows = Tuple{Int, ExactRational, Int}[]
+    nneg_rows = Tuple{Int, ExactRational, Int}[]
+
+    for idx0 in sort!(collect(keys(y_hat)))
+      yi = y_hat[idx0]
+      iszero(yi) && continue
+      con = _get_vorc_con(vb, idx0, virt_cons)
+      if con.sense == 'E'
+        push!(eq_mults, (idx0, yi))
+      else
+        sig = con.sense == 'G' ? 1 : -1
+        gam = -ExactRational(sig) * yi
+        is_int_row =
+          denominator(con.rhs) == 1 &&
+          all(kv -> em.is_integer[kv[1]] && denominator(kv[2]) == 1, con.coeffs)
+        ni = is_int_row ? floor(BigInt, gam + (one(ExactRational) - f0_q)) : BigInt(0)
+        if !iszero(ni)
+          n_sig = ExactRational(ni * sig)
+          for (j, aij) in con.coeffs
+            nv = get(d_split, j, zero(ExactRational)) + n_sig * aij
+            iszero(nv) ? delete!(d_split, j) : (d_split[j] = nv)
+          end
+          beta_tilde += n_sig * con.rhs
+        end
+        gam_tilde = gam - (ni // BigInt(1))
+        if gam_tilde > zero(ExactRational)
+          push!(npos_rows, (idx0, gam_tilde, sig))
+        elseif gam_tilde < zero(ExactRational)
+          push!(nneg_rows, (idx0, -gam_tilde, sig))
+        end
+      end
+    end
+
+    (isempty(d_split) || (isempty(npos_rows) && isempty(nneg_rows))) && continue
+    _is_obj_rnd_applicable(em, d_split) || continue
+
+    pi0 = floor(BigInt, beta_tilde) // BigInt(1)
+    f_tilde = beta_tilde - pi0
+    one_minus_f = one(ExactRational) - f_tilde
+    (f_tilde <= 0 || one_minus_f <= 0) && continue
+
+    a_gmi = Dict{Int, ExactRational}()
+    b_gmi = one(ExactRational)
+    for (idx0, gt, sig) in npos_rows
+      con = _get_vorc_con(vb, idx0, virt_cons)
+      w = (gt / f_tilde) * ExactRational(sig)
+      for (j, aij) in con.coeffs
+        nv = get(a_gmi, j, zero(ExactRational)) + w * aij
+        iszero(nv) ? delete!(a_gmi, j) : (a_gmi[j] = nv)
+      end
+      b_gmi += w * con.rhs
+    end
+    for (idx0, gt_abs, sig) in nneg_rows
+      con = _get_vorc_con(vb, idx0, virt_cons)
+      w = (gt_abs / one_minus_f) * ExactRational(sig)
+      for (j, aij) in con.coeffs
+        nv = get(a_gmi, j, zero(ExactRational)) + w * aij
+        iszero(nv) ? delete!(a_gmi, j) : (a_gmi[j] = nv)
+      end
+      b_gmi += w * con.rhs
+    end
+    isempty(a_gmi) && continue
+    _is_compact_cut(a_gmi, b_gmi) || continue
+
+    act_x = sum((Float64(cj) * primals[j] for (j, cj) in a_gmi); init = 0.0)
+    viol = Float64(b_gmi) - act_x
+    nrm = max(1.0, sqrt(sum((Float64(cj)^2 for (_, cj) in a_gmi); init = 0.0)))
+    norm_viol = viol / nrm
+    score = norm_viol / (1.0 + 0.05 * sqrt(length(a_gmi)))
+    if viol > 1e-4 && norm_viol >= min_efficacy * 0.5
+      recipe = (d_split, pi0, f_tilde, one_minus_f, eq_mults, npos_rows, nneg_rows)
+      return (score, :gmi, a_gmi, b_gmi, Tuple{Int, ExactRational}[], recipe)
+    end
+  end
+  return nothing
+end
+
+function _referenced_indices_of_cut(cand)
+  (_, kind, _, _, terms_cg, recipe) = cand
+  refs = Int[]
+  if kind == :cg
+    for (ci, _) in terms_cg
+      push!(refs, ci)
+    end
+  else
+    (_, _, _, _, eq_mults, npos_rows, nneg_rows) = recipe
+    for (ci, _) in eq_mults
+      push!(refs, ci)
+    end
+    for (ci, _, _) in npos_rows
+      push!(refs, ci)
+    end
+    for (ci, _, _) in nneg_rows
+      push!(refs, ci)
+    end
+  end
+  return refs
+end
+
+function _remap_cut_candidate(cand, idx_remap::Dict{Int, Int})
+  (sc, kind, lhs_cut, rhs_cut, terms_cg, recipe) = cand
+  mp(ci::Int) = get(idx_remap, ci, ci)
+  if kind == :cg
+    merged = Dict{Int, ExactRational}()
+    for (ci, mv) in terms_cg
+      rci = mp(ci)
+      nv = get(merged, rci, zero(ExactRational)) + mv
+      iszero(nv) ? delete!(merged, rci) : (merged[rci] = nv)
+    end
+    new_terms = Tuple{Int, ExactRational}[(ci, merged[ci]) for ci in sort!(collect(keys(merged)))]
+    return (sc, :cg, lhs_cut, rhs_cut, new_terms, nothing)
+  else
+    (d_split, pi0, f_tilde, one_minus_f, eq_mults, npos_rows, nneg_rows) = recipe
+    new_eq = Tuple{Int, ExactRational}[(mp(ci), v) for (ci, v) in eq_mults]
+    new_np = Tuple{Int, ExactRational, Int}[(mp(ci), v, s) for (ci, v, s) in npos_rows]
+    new_nn = Tuple{Int, ExactRational, Int}[(mp(ci), v, s) for (ci, v, s) in nneg_rows]
+    new_rec = (d_split, pi0, f_tilde, one_minus_f, new_eq, new_np, new_nn)
+    return (sc, :gmi, lhs_cut, rhs_cut, Tuple{Int, ExactRational}[], new_rec)
+  end
+end
+
+function _emit_vorc_cut_candidate!(orac::_VORCOracle, cand, stats::VORCStats)
+  vb = orac.vb
+  (_, kind, lhs_cut, rhs_cut, terms_cg, recipe) = cand
+  if kind == :cg
+    lin_idx0 = add_lincomb!(vb, 'G', terms_cg; name = "d$(length(vb.derivations))")
+    stats.num_lin_steps += 1
+    rnd_idx0 = add_cg_round!(vb, 'G', [(lin_idx0, 1 // 1)]; name = "d$(length(vb.derivations))")
+    stats.num_rnd_steps += 1
+    stats.num_cg_cuts += 1
+    _oracle_add_permanent_con!(orac, rnd_idx0)
+    return rnd_idx0
+  else
+    (d_split, pi0, f_tilde, one_minus_f, eq_mults, npos_rows, nneg_rows) = recipe
+    denom_prod = f_tilde * one_minus_f
+
+    # 1. Left branch assumption: d'x <= pi0 ('L')
+    asm1 = add_assumption!(vb, d_split, 'L', pi0; name = "d$(length(vb.derivations))")
+    stats.num_asm_steps += 1
+
+    # 2. Left branch linear combination
+    b1 = Dict{Int, ExactRational}(asm1 => -one(ExactRational) / f_tilde)
+    for (idx0, yi) in eq_mults
+      nv = get(b1, idx0, zero(ExactRational)) + (yi / f_tilde)
+      iszero(nv) ? delete!(b1, idx0) : (b1[idx0] = nv)
+    end
+    for (idx0, gt_abs, sig) in nneg_rows
+      nv = get(b1, idx0, zero(ExactRational)) + (gt_abs / denom_prod) * ExactRational(sig)
+      iszero(nv) ? delete!(b1, idx0) : (b1[idx0] = nv)
+    end
+    t1 = Tuple{Int, ExactRational}[(ci, b1[ci]) for ci in sort!(collect(keys(b1)))]
+    lin1 = add_lincomb!(vb, 'G', t1; name = "d$(length(vb.derivations))")
+    stats.num_lin_steps += 1
+
+    # 3. Right branch assumption: d'x >= pi0 + 1 ('G')
+    asm2 = add_assumption!(
+      vb,
+      d_split,
+      'G',
+      pi0 + one(ExactRational);
+      name = "d$(length(vb.derivations))",
+    )
+    stats.num_asm_steps += 1
+
+    # 4. Right branch linear combination
+    b2 = Dict{Int, ExactRational}(asm2 => one(ExactRational) / one_minus_f)
+    for (idx0, yi) in eq_mults
+      nv = get(b2, idx0, zero(ExactRational)) - (yi / one_minus_f)
+      iszero(nv) ? delete!(b2, idx0) : (b2[idx0] = nv)
+    end
+    for (idx0, gt, sig) in npos_rows
+      nv = get(b2, idx0, zero(ExactRational)) + (gt / denom_prod) * ExactRational(sig)
+      iszero(nv) ? delete!(b2, idx0) : (b2[idx0] = nv)
+    end
+    t2 = Tuple{Int, ExactRational}[(ci, b2[ci]) for ci in sort!(collect(keys(b2)))]
+    lin2 = add_lincomb!(vb, 'G', t2; name = "d$(length(vb.derivations))")
+    stats.num_lin_steps += 1
+
+    # 5. Unsplit discharging both assumptions into globally valid GMI cut
+    uns_idx = add_unsplit!(
+      vb,
+      lhs_cut,
+      'G',
+      rhs_cut,
+      lin1,
+      asm1,
+      lin2,
+      asm2;
+      name = "d$(length(vb.derivations))",
+    )
+    stats.num_uns_steps += 1
+    stats.num_gmi_cuts += 1
+    _oracle_add_permanent_con!(orac, uns_idx)
+    return uns_idx
+  end
+end
+
+"""
+    vorc_generate_root_cuts!(
+      orac::_VORCOracle;
+      z_lin_star = nothing,
+      cut_rounds::Int = 5,
+      cut_mode::Symbol = :auto,
+      max_cuts_per_round::Int = 15,
+      min_cut_efficacy::Float64 = 0.08,
+      active_cuts_only::Bool = true,
+      stats::VORCStats = VORCStats(),
+    ) -> Int
+
+Generate certified root cutting planes inside `orac.vb` and append them permanently to `orac`:
+- `:cg` uses 2-line GCD-strengthened fractional-shift Chvátal–Gomory derivations (`1 lin + 1 rnd`).
+- `:gmi` uses 5-line GMI split-disjunction derivations (`2 asm + 2 lin + 1 uns`), supporting
+  continuous variables without weakening via box bounds.
+- `:auto` prefers `:cg` when pure-integer and falls back to `:gmi` whenever continuous variables appear.
+- When `active_cuts_only = true` (default), cuts are first separated tentatively in the LP oracle
+  across all rounds, and only the cuts that are active/binding (`dual != 0`) at the final post-cut
+  root LP optimum—plus their DAG ancestors—are emitted into `VIPRBuilder`, eliminating dead-cut bloat.
+"""
+function vorc_generate_root_cuts!(
+  orac::_VORCOracle;
+  z_lin_star::Union{Nothing, ExactRational} = nothing,
+  cut_rounds::Int = 5,
+  cut_mode::Symbol = :auto,
+  max_cuts_per_round::Int = 15,
+  min_cut_efficacy::Float64 = 0.08,
+  active_cuts_only::Bool = true,
+  stats::VORCStats = VORCStats(),
+)
+  cut_mode in (:auto, :cg, :gmi) ||
+    throw(ArgumentError("cut_mode must be :auto, :cg, or :gmi, got $cut_mode"))
+  cut_rounds <= 0 && return 0
+
+  vb = orac.vb
+  em = vb.em
+  n_pre = length(vb.base_cons) + length(vb.derivations)
+  virt_cons = Dict{Int, _VIPRCon}()
+  tentative = Vector{Tuple{Int, ConstraintRef, Any}}() # (virt_idx, cref, cand)
+
+  initial_lp_obj = NaN
+  prev_lp_obj = em.objsense == :max ? Inf : -Inf
+
+  for rnd = 1:cut_rounds
+    (st, lp_obj, primals, _) = _oracle_solve_lp!(orac, stats)
+    st == :infeasible && break
+    isnan(initial_lp_obj) && (initial_lp_obj = lp_obj)
+
+    # Stop early if root LP bound already meets target optimum z_lin_star
+    if z_lin_star !== nothing
+      z_f = Float64(z_lin_star)
+      obj_dict = Dict{Int, ExactRational}(j => em.c[j] for j = 1:length(em.c) if !iszero(em.c[j]))
+      rnd_obj = _is_obj_rnd_applicable(em, obj_dict)
+      meets = if em.objsense == :max
+        (rnd_obj ? floor(lp_obj + 1e-7) : lp_obj) <= z_f + 1e-7
+      else
+        (rnd_obj ? ceil(lp_obj - 1e-7) : lp_obj) >= z_f - 1e-7
+      end
+      meets && break
+    end
+
+    if rnd >= 3
+      imp = em.objsense == :max ? (prev_lp_obj - lp_obj) : (lp_obj - prev_lp_obj)
+      imp < 1e-4 * max(1.0, abs(lp_obj)) && break
+    end
+    prev_lp_obj = lp_obj
+
+    bas = _extract_oracle_basis_lu(orac, virt_cons)
+    bas === nothing && break
+    (F, basic_vars, var_to_bpos, nb_cons) = bas
+    kb = length(basic_vars)
+    bm = _eff_to_bound_map(_init_eff_bounds(vb))
+
+    frac_vars = Tuple{Int, Int, Float64}[]
+    for j in em.int_vars
+      pos_j = var_to_bpos[j]
+      pos_j > 0 || continue
+      f0 = primals[j] - floor(primals[j])
+      if 1e-4 < f0 < 1.0 - 1e-4
+        push!(frac_vars, (j, pos_j, f0))
+      end
+    end
+    isempty(frac_vars) && break
+    sort!(frac_vars; by = x -> abs(x[3] - 0.5))
+    length(frac_vars) > 60 && resize!(frac_vars, 60)
+
+    cands = Any[]
+    seen_lhs = Set{Tuple{Dict{Int, ExactRational}, ExactRational}}()
+    rhs_e = zeros(Float64, kb)
+    for (k_var, pos_k, f0) in frac_vars
+      fill!(rhs_e, 0.0)
+      rhs_e[pos_k] = 1.0
+      y_vec = F \ rhs_e
+      y_float = Dict{Int, Float64}()
+      for (p, idx0) in enumerate(nb_cons)
+        v = y_vec[p]
+        (isfinite(v) && abs(v) > 1e-13) && (y_float[idx0] = v)
+      end
+      isempty(y_float) && continue
+
+      cand = if cut_mode == :cg
+        _build_vorc_cg_candidate(vb, k_var, f0, y_float, primals, bm, min_cut_efficacy, virt_cons)
+      elseif cut_mode == :gmi
+        _build_vorc_gmi_candidate(vb, k_var, y_float, primals, bm, min_cut_efficacy, virt_cons)
+      else
+        c_cg = _build_vorc_cg_candidate(
+          vb,
+          k_var,
+          f0,
+          y_float,
+          primals,
+          bm,
+          min_cut_efficacy,
+          virt_cons,
+        )
+        c_cg !== nothing ? c_cg :
+        _build_vorc_gmi_candidate(vb, k_var, y_float, primals, bm, min_cut_efficacy, virt_cons)
+      end
+      if cand !== nothing
+        sig_key = (cand[3], cand[4])
+        if !(sig_key in seen_lhs)
+          push!(seen_lhs, sig_key)
+          push!(cands, cand)
+        end
+      end
+    end
+
+    isempty(cands) && break
+    sort!(cands; by = c -> c[1], rev = true)
+    n_take = min(length(cands), max_cuts_per_round)
+    for idx_c = 1:n_take
+      cand = cands[idx_c]
+      virt_idx = n_pre + length(tentative)
+      vcon = _VIPRCon("_tent_$virt_idx", 'G', cand[4], cand[3])
+      virt_cons[virt_idx] = vcon
+      cref = _add_explicit_vipr_con!(orac.model, orac.vars, vcon)
+      orac.cref_map[virt_idx] = cref
+      push!(tentative, (virt_idx, cref, cand))
+    end
+  end
+
+  isempty(tentative) && return 0
+
+  # Determine active/binding cuts at final post-cut root LP
+  T_cnt = length(tentative)
+  keep = trues(T_cnt)
+  if active_cuts_only
+    fill!(keep, false)
+    (st_end, end_lp_obj, _, end_mults) = _oracle_solve_lp!(orac, stats)
+    if st_end == :infeasible
+      for t = 1:T_cnt
+        v_idx = tentative[t][1]
+        abs(get(end_mults, v_idx, 0.0)) > 1e-10 && (keep[t] = true)
+      end
+      !any(keep) && fill!(keep, true)
+    else
+      # Require meaningful bound progress unless root gap closed completely
+      meaningful = true
+      if !isnan(initial_lp_obj) && z_lin_star !== nothing
+        init_gap = abs(Float64(z_lin_star) - initial_lp_obj)
+        imp = em.objsense == :max ? (initial_lp_obj - end_lp_obj) : (end_lp_obj - initial_lp_obj)
+        if init_gap > 1e-6 && imp < 0.02 * init_gap && imp < 1e-3
+          meaningful = false
+        end
+      end
+      if meaningful
+        for t = 1:T_cnt
+          (v_idx, cref, _) = tentative[t]
+          is_act =
+            abs(get(end_mults, v_idx, 0.0)) > 1e-9 ||
+            MOI.get(orac.model, MOI.ConstraintBasisStatus(), cref) != MOI.BASIC
+          is_act && (keep[t] = true)
+        end
+      end
+    end
+
+    # Backward DAG closure: keep any ancestor tentative cut referenced by an active cut
+    for t = T_cnt:-1:1
+      keep[t] || continue
+      for ref_i in _referenced_indices_of_cut(tentative[t][3])
+        if ref_i >= n_pre
+          anc_t = ref_i - n_pre + 1
+          (1 <= anc_t <= T_cnt) && (keep[anc_t] = true)
+        end
+      end
+    end
+  end
+
+  # Remove all temporary tentative constraints from oracle, then emit kept DAG cleanly into vb & oracle
+  for (v_idx, cref, _) in tentative
+    delete!(orac.cref_map, v_idx)
+    delete(orac.model, cref)
+  end
+
+  idx_remap = Dict{Int, Int}()
+  total_emitted = 0
+  for t = 1:T_cnt
+    keep[t] || continue
+    (v_idx, _, cand) = tentative[t]
+    remapped_cand = _remap_cut_candidate(cand, idx_remap)
+    real_idx0 = _emit_vorc_cut_candidate!(orac, remapped_cand, stats)
+    idx_remap[v_idx] = real_idx0
+    total_emitted += 1
+  end
+
+  return total_emitted
+end
+
 # Helper: solve initial MIP via black-box solver when x_star is not supplied
 function _solve_initial_mip_oracle(em::ExactModel, mip_optimizer)
   n = length(em.c)
@@ -1480,6 +2173,11 @@ function synthesize_vipr(
   search::Symbol = :dfs,
   strong_branching::Bool = false,
   propagate::Bool = false,
+  cut_rounds::Int = 0,
+  cut_mode::Symbol = :auto,
+  max_cuts_per_round::Int = 15,
+  min_cut_efficacy::Float64 = 0.08,
+  active_cuts_only::Bool = true,
   max_nodes::Int = 50_000,
   vipr_path::Union{Nothing, AbstractString} = nothing,
   version::AbstractString = "1.1",
@@ -1541,6 +2239,19 @@ function synthesize_vipr(
   orac = _VORCOracle(vb, lp_optimizer)
   for (_, _, der_idx0) in prop_bounds
     _oracle_add_permanent_con!(orac, der_idx0)
+  end
+
+  if cut_rounds > 0
+    vorc_generate_root_cuts!(
+      orac;
+      z_lin_star = z_lin_star,
+      cut_rounds = cut_rounds,
+      cut_mode = cut_mode,
+      max_cuts_per_round = max_cuts_per_round,
+      min_cut_efficacy = min_cut_efficacy,
+      active_cuts_only = active_cuts_only,
+      stats = stats,
+    )
   end
 
   final_idx0 = if search == :dfs
